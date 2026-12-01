@@ -21,6 +21,7 @@ most one every 15 seconds.
 import functools
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -372,10 +373,19 @@ def sync_now(db: Session = Depends(get_db), current_user=Depends(get_current_use
 def list_job_cards(
     q: Optional[str] = None,
     limit: int = Query(300, ge=1, le=1000),
+    part_number: Optional[str] = None,
+    item_name: Optional[str] = None,
+    only_open: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
-    """One row per Job Card No (a card can have several Store issues), newest first."""
+    """One row per Job Card No (a card can have several Store issues), newest first.
+
+    used_qty    = the most pieces any one operation of the card has produced (what has been taken
+                  from the card); pending_qty = issued - used.
+    matches     = True/False when part_number + item_name are given and the item's spec is known:
+                  does the card's material appear in that item's spec (so it is the right material).
+    only_open   = leave out cards that are fully used (pending <= 0)."""
     sync_error = _sync_if_stale(db)
     last = db.execute(text("SELECT max(synced_at) FROM store_issues")).scalar()
     rows = db.execute(text("""
@@ -387,8 +397,13 @@ def list_job_cards(
                max(s.part_number)                               AS store_part,
                max(s.department)                                AS department,
                min(s.issue_date)                                AS issue_date,
+               min(s.store_issue_id)                            AS first_issue_id,
                (SELECT count(*) FROM production_log_entries p
-                 WHERE upper(trim(p.job_card_no)) = upper(trim(max(s.job_card_no)))) AS entries
+                 WHERE upper(trim(p.job_card_no)) = upper(trim(max(s.job_card_no)))) AS entries,
+               COALESCE((SELECT max(t.opsum) FROM (
+                            SELECT sum(p.produced_qty) AS opsum FROM production_log_entries p
+                            WHERE upper(trim(p.job_card_no)) = upper(trim(max(s.job_card_no)))
+                            GROUP BY coalesce(p.bom_item_name, ''), p.operation_name) t), 0) AS used_qty
         FROM store_issues s
         WHERE s.job_card_no IS NOT NULL AND trim(s.job_card_no) <> '' AND s.approval_status <> 'rejected'
           AND (CAST(:q AS TEXT) IS NULL OR s.job_card_no ILIKE '%' || CAST(:q AS TEXT) || '%'
@@ -397,11 +412,30 @@ def list_job_cards(
         ORDER BY max(s.issue_date) DESC NULLS LAST, max(s.store_issue_id) DESC
         LIMIT :limit
     """), {"q": (q or "").strip() or None, "limit": limit}).mappings().all()
+    cards = [dict(r) for r in rows]
+
+    spec = None
+    if part_number and item_name:
+        spec = db.execute(text(
+            "SELECT spec FROM bom_items WHERE lower(part_number) = lower(:p) AND item_name ILIKE :i LIMIT 1"
+        ), {"p": part_number.strip(), "i": item_name.strip()}).scalar()
+    # Compare the SIZE numbers (22.2 x 2 x 841), so "2" and "2.0", spaces, "mm" and grade words do not matter.
+    nums = lambda v: [float(x) for x in re.findall(r"\d+(?:\.\d+)?", v or "")]
+    has_seq = lambda hay, needle: any(hay[i:i + len(needle)] == needle for i in range(len(hay) - len(needle) + 1))
+    spec_nums = nums(spec)
+
+    for c in cards:
+        issued, used = c["issued_qty"], c["used_qty"]
+        c["pending_qty"] = (issued - used) if issued is not None and used is not None else None
+        mat_nums = nums(c["material"])
+        c["matches"] = has_seq(spec_nums, mat_nums) if (spec_nums and len(mat_nums) >= 2) else None
+    if only_open:
+        cards = [c for c in cards if c["pending_qty"] is None or c["pending_qty"] > 0]
     return {
         "configured": is_configured(),
         "last_synced": last,
         "sync_error": sync_error,
-        "cards": [dict(r) for r in rows],
+        "cards": cards,
     }
 
 
@@ -515,6 +549,8 @@ def get_job_card(job_card_no: str, db: Session = Depends(get_db), current_user=D
         "total_ng": sum(s["ng"] for s in steps),
         "last_step_name": steps[-1]["operation_name"] if steps else None,
         "last_step_ok": steps[-1]["ok"] if steps else 0,
+        "used_qty": max((s["produced"] for s in steps), default=0),
+        "pending_qty": (float(head["issued_qty"]) - max((s["produced"] for s in steps), default=0)) if head["issued_qty"] is not None else None,
         "lines": _load_lines(db, jc),
         "can_delete_lines": _role_name(current_user) in LINE_DELETE_ROLES,
     }
