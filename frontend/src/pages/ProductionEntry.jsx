@@ -1,10 +1,27 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import Layout from "../components/Layout";
 import TimeInput, { fmtTime } from "../components/TimeInput";
 import api from "../api/client";
 
 const LINES = ["Tube", "Fabrication", "Press Shop"];
+
+const fmtD = (iso) => {
+  if (!iso) return "";
+  const [y, m, d] = String(iso).slice(0, 10).split("-");
+  return `${d}/${m}/${y}`;
+};
+const qn = (v) => (v == null ? "\u2014" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 }));
+
+// FIFO: cards of the right material first, then the oldest card first.
+const fifoSort = (a, b) => {
+  const rank = (c) => (c.matches === true ? 0 : c.matches == null ? 1 : 2);
+  return (
+    rank(a) - rank(b) ||
+    String(a.issue_date || "9999").localeCompare(String(b.issue_date || "9999")) ||
+    Number(a.first_issue_id || 0) - Number(b.first_issue_id || 0)
+  );
+};
 
 // Reference only, shown on the form -- matches the router's PLANNED_BREAKS exactly.
 const PLANNED_BREAKDOWN = [
@@ -43,7 +60,11 @@ export default function ProductionEntry() {
   const [parts, setParts] = useState([]);
   const [items, setItems] = useState([]);
   const [notice, setNotice] = useState("");           // green confirmation after a save
-  const [storeCards, setStoreCards] = useState([]);   // Job Cards pulled from the Store
+  const [storeCards, setStoreCards] = useState([]);   // open Job Cards (pending > 0) from the Store, oldest first
+  const [cardInfo, setCardInfo] = useState(null);       // the card typed in the box: issued / used / pending
+  const [switchNote, setSwitchNote] = useState("");
+  const [cardsVersion, setCardsVersion] = useState(0); // bumped after each save to refresh used / pending
+  const prevCards = useRef([]);
   const [operations, setOperations] = useState([]);
   const [form, setForm] = useState(emptyForm);
   const [entries, setEntries] = useState([]);
@@ -57,18 +78,75 @@ export default function ProductionEntry() {
 
   useEffect(() => {
     api.get("/master-data/parts").then((r) => setParts(r.data));
-    api
-      .get("/store/job-cards", { params: { limit: 200 } })
-      .then((r) => setStoreCards(r.data.cards || []))
-      .catch(() => setStoreCards([]));
     loadEntries();
   }, []);
+
+  // Open Job Cards, oldest first. A card that is fully used is left out. When the part and item are chosen,
+  // cards of the right material come first and the oldest one is picked for you.
+  useEffect(() => {
+    let alive = true;
+    const params = { limit: 1000, only_open: true };
+    if (form.part_number && form.bom_item_name) {
+      params.part_number = form.part_number;
+      params.item_name = form.bom_item_name;
+    }
+    api
+      .get("/store/job-cards", { params })
+      .then((r) => {
+        if (!alive) return;
+        const cards = (r.data.cards || []).sort(fifoSort);
+        const prev = prevCards.current;
+        prevCards.current = cards;
+        setStoreCards(cards);
+        const first = cards.find((c) => c.matches === true);
+        setForm((f) => {
+          const cur = f.job_card_no.trim().toLowerCase();
+          const was = prev.some((c) => c.job_card_no.toLowerCase() === cur);
+          const still = cards.some((c) => c.job_card_no.toLowerCase() === cur);
+          if (first && !cur) return { ...f, job_card_no: first.job_card_no };
+          if (first && cur && was && !still) {
+            setSwitchNote(`Job Card ${f.job_card_no} is fully used. Now using the next card ${first.job_card_no} (pending ${qn(first.pending_qty)}).`);
+            return { ...f, job_card_no: first.job_card_no };
+          }
+          return f;
+        });
+      })
+      .catch(() => alive && setStoreCards([]));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.part_number, form.bom_item_name, cardsVersion]);
+
+  // Details of the card that is in the box (also when it is fully used and no longer in the list).
+  useEffect(() => {
+    const jc = form.job_card_no.trim();
+    if (!jc) {
+      setCardInfo(null);
+      return undefined;
+    }
+    let alive = true;
+    const t = setTimeout(() => {
+      api
+        .get("/store/job-cards", { params: { q: jc, limit: 20 } })
+        .then((r) => {
+          if (!alive) return;
+          const hit = (r.data.cards || []).find((c) => c.job_card_no.toLowerCase() === jc.toLowerCase());
+          setCardInfo(hit ? { found: true, ...hit } : { found: false });
+        })
+        .catch(() => alive && setCardInfo(null));
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [form.job_card_no, cardsVersion]);
 
   const handleChange = (e) => setForm({ ...form, [e.target.name]: e.target.value });
 
   const handlePartChange = async (e) => {
     const partNumber = e.target.value;
-    setForm({ ...form, part_number: partNumber, bom_item_name: "", operation_name: "" });
+    setForm({ ...form, part_number: partNumber, bom_item_name: "", operation_name: "", job_card_no: "" });
     setOperations([]);
     if (!partNumber) return setItems([]);
     try {
@@ -150,6 +228,8 @@ export default function ProductionEntry() {
         setNotice(saved.job_card_no ? `Saved. Attached to Job Card ${saved.job_card_no}.` : "Saved (no Job Card attached).");
       }
       setForm({ ...emptyForm, line: form.line, part_number: form.part_number, bom_item_name: form.bom_item_name, job_card_no: form.job_card_no });
+      setSwitchNote("");
+      setCardsVersion((v) => v + 1);
       await loadEntries();
     } catch (err) {
       setError(err.response?.data?.detail || "Could not save the entry.");
@@ -198,20 +278,37 @@ export default function ProductionEntry() {
               maxLength={50}
               autoComplete="off"
               value={form.job_card_no}
-              onChange={handleChange}
+              onChange={(e) => {
+                setSwitchNote("");
+                handleChange(e);
+              }}
             />
             <datalist id="job-card-suggestions">
               {storeCards.map((c) => (
                 <option key={c.job_card_no} value={c.job_card_no}>
-                  {[c.material, c.issued_qty != null ? `${Number(c.issued_qty)} ${c.uom || ""}`.trim() : null].filter(Boolean).join(" · ")}
+                  {[
+                    fmtD(c.issue_date),
+                    c.material,
+                    `pending ${qn(c.pending_qty)} of ${qn(c.issued_qty)}`,
+                    c.matches === false ? "other material" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </option>
               ))}
-              {[...new Set(entries.map((e) => e.job_card_no).filter(Boolean))]
-                .filter((j) => !storeCards.some((c) => c.job_card_no.toLowerCase() === j.toLowerCase()))
-                .map((j) => (
-                  <option key={j} value={j} />
-                ))}
             </datalist>
+            {switchNote && <div className="text-[11px] text-orange-600 mt-1">{switchNote}</div>}
+            {cardInfo && cardInfo.found && (
+              <div className={`text-[11px] mt-1 ${Number(cardInfo.pending_qty) <= 0 ? "text-danger" : "text-ink-soft"}`}>
+                {fmtD(cardInfo.issue_date)} · issued {qn(cardInfo.issued_qty)} · used {qn(cardInfo.used_qty)} · pending {qn(cardInfo.pending_qty)}
+                {Number(cardInfo.pending_qty) <= 0 && storeCards[0] && storeCards[0].job_card_no.toLowerCase() !== cardInfo.job_card_no.toLowerCase()
+                  ? ` — fully used. Next card: ${storeCards[0].job_card_no} (pending ${qn(storeCards[0].pending_qty)})`
+                  : Number(cardInfo.pending_qty) <= 0
+                  ? " — fully used"
+                  : ""}
+              </div>
+            )}
+            {cardInfo && !cardInfo.found && <div className="text-[11px] text-ink-soft mt-1">Not a Store Job Card (typed by hand).</div>}
           </div>
           <div>
             <label className="label">Item</label>
@@ -253,7 +350,7 @@ export default function ProductionEntry() {
           </div>
           <div>
             <label className="label">Operation End Time</label>
-            <TimeInput value={form.end_time} onChange={(v) => setForm((f) => ({ ...f, end_time: v }))} />
+            <TimeInput value={form.end_time} suggestFrom={form.start_time} onChange={(v) => setForm((f) => ({ ...f, end_time: v }))} />
           </div>
           <div>
             <label className="label">Planned Qty</label>
