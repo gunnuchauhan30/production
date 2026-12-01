@@ -233,6 +233,8 @@ function CardView({ jobCardNo, onClose }) {
     ["Material", dash(card.material)],
     ["Requisition Qty", card.required_qty != null ? `${num(card.required_qty)} ${card.uom || ""}`.trim() : "\u2014"],
     ["Qty Issued", qty],
+    ["Used (production)", num(card.used_qty)],
+    ["Pending", card.pending_qty != null ? `${num(card.pending_qty)}${Number(card.pending_qty) <= 0 ? "  (fully used)" : ""}` : "\u2014"],
     ["Issued By", dash(card.issued_by)],
     ["MTC No / Heat No.", dash(card.lots)],
     ["Supplier Name", dash(card.supplier)],
@@ -422,7 +424,8 @@ function CardView({ jobCardNo, onClose }) {
 
       <p className="text-[11px] text-ink-soft mt-3">
         Rows fill by themselves from Production Logs entries that carry this Job Card No. Click an operation to see its separate entries. R/W and Hold are not recorded in Production Logs.
-        The Store quantity is in the Store’s unit ({card.uom || "KG/NOS"}) while production counts pieces, so the two are not subtracted from each other.
+        Used = pieces produced by the busiest operation of this card (the first operation takes the material). Pending = Qty Issued − Used, compared 1 to 1 with the pieces produced.
+        When Pending reaches 0 the card is fully used and no longer appears in the Production Logs list.
       </p>
     </div>
   );
@@ -511,6 +514,8 @@ export default function RouteCard() {
                 <th>Job Card No</th>
                 <th>Material</th>
                 <th>Qty Issued</th>
+                <th>Used</th>
+                <th>Pending</th>
                 <th>Lot</th>
                 <th>Department</th>
                 <th>Issue Date</th>
@@ -530,6 +535,11 @@ export default function RouteCard() {
                   <td className="font-medium">{c.job_card_no}</td>
                   <td>{dash(c.material)}</td>
                   <td>{c.issued_qty != null ? `${num(c.issued_qty)} ${c.uom || ""}` : "\u2014"}</td>
+                  <td>{num(c.used_qty)}</td>
+                  <td className={Number(c.pending_qty) <= 0 ? "text-danger font-medium" : "font-medium"}>
+                    {num(c.pending_qty)}
+                    {c.pending_qty != null && Number(c.pending_qty) <= 0 && <span className="block text-[10px]">fully used</span>}
+                  </td>
                   <td>{dash(c.lots)}</td>
                   <td>{dash(c.department)}</td>
                   <td>{dash(c.issue_date)}</td>
@@ -538,14 +548,14 @@ export default function RouteCard() {
               ))}
               {!loading && data.cards.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="text-center text-ink-soft py-6">
+                  <td colSpan={9} className="text-center text-ink-soft py-6">
                     {data.configured ? "No Job Cards found." : "Connect the Store to see Job Cards."}
                   </td>
                 </tr>
               )}
               {loading && data.cards.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="text-center text-ink-soft py-6">
+                  <td colSpan={9} className="text-center text-ink-soft py-6">
                     Loading…
                   </td>
                 </tr>
