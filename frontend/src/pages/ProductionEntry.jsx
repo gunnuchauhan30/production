@@ -60,6 +60,7 @@ export default function ProductionEntry() {
   const [parts, setParts] = useState([]);
   const [items, setItems] = useState([]);
   const [notice, setNotice] = useState("");           // green confirmation after a save
+  const [warn, setWarn] = useState("");               // orange warning after a save
   const [storeCards, setStoreCards] = useState([]);   // open Job Cards (pending > 0) from the Store, oldest first
   const [cardInfo, setCardInfo] = useState(null);       // the card typed in the box: issued / used / pending
   const [switchNote, setSwitchNote] = useState("");
@@ -90,6 +91,8 @@ export default function ProductionEntry() {
       params.part_number = form.part_number;
       params.item_name = form.bom_item_name;
     }
+    // Room is counted for the chosen operation: a card used up at Stamping still has room for Knurling.
+    if (form.operation_name) params.operation_name = form.operation_name;
     api
       .get("/store/job-cards", { params })
       .then((r) => {
@@ -105,7 +108,7 @@ export default function ProductionEntry() {
           const still = cards.some((c) => c.job_card_no.toLowerCase() === cur);
           if (first && !cur) return { ...f, job_card_no: first.job_card_no };
           if (first && cur && was && !still) {
-            setSwitchNote(`Job Card ${f.job_card_no} is fully used. Now using the next card ${first.job_card_no} (pending ${qn(first.pending_qty)}).`);
+            setSwitchNote(`Job Card ${f.job_card_no} has nothing pending for this operation. Now using the next card ${first.job_card_no} (pending ${qn(first.op_pending_qty ?? first.pending_qty)}).`);
             return { ...f, job_card_no: first.job_card_no };
           }
           return f;
@@ -116,7 +119,7 @@ export default function ProductionEntry() {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.part_number, form.bom_item_name, cardsVersion]);
+  }, [form.part_number, form.bom_item_name, form.operation_name, cardsVersion]);
 
   // Details of the card that is in the box (also when it is fully used and no longer in the list).
   useEffect(() => {
@@ -128,7 +131,14 @@ export default function ProductionEntry() {
     let alive = true;
     const t = setTimeout(() => {
       api
-        .get("/store/job-cards", { params: { q: jc, limit: 20 } })
+        .get("/store/job-cards", {
+          params: {
+            q: jc,
+            limit: 20,
+            ...(form.operation_name ? { operation_name: form.operation_name } : {}),
+            ...(form.operation_name && form.bom_item_name ? { item_name: form.bom_item_name } : {}),
+          },
+        })
         .then((r) => {
           if (!alive) return;
           const hit = (r.data.cards || []).find((c) => c.job_card_no.toLowerCase() === jc.toLowerCase());
@@ -140,7 +150,7 @@ export default function ProductionEntry() {
       alive = false;
       clearTimeout(t);
     };
-  }, [form.job_card_no, cardsVersion]);
+  }, [form.job_card_no, form.operation_name, form.bom_item_name, cardsVersion]);
 
   const handleChange = (e) => setForm({ ...form, [e.target.name]: e.target.value });
 
@@ -194,6 +204,7 @@ export default function ProductionEntry() {
     e.preventDefault();
     setError("");
     setNotice("");
+    setWarn("");
     if (!form.start_time || !form.end_time) {
       setError("Pick the Start and End time: hour, minute and AM/PM.");
       return;
@@ -225,7 +236,15 @@ export default function ProductionEntry() {
         // The server did not keep the Job Card No: it is running an older version.
         setError("The entry was saved, but its Job Card No. was NOT stored. The server needs the latest update. Tell the person who maintains the software.");
       } else {
-        setNotice(saved.job_card_no ? `Saved. Attached to Job Card ${saved.job_card_no}.` : "Saved (no Job Card attached).");
+        const allocs = saved.job_card_allocations || [];
+        const unalloc = Number(saved.job_card_unallocated || 0);
+        const same = allocs.length === 1 && allocs[0].job_card_no.toLowerCase() === (saved.job_card_no || "").toLowerCase();
+        if (!saved.job_card_no) setNotice("Saved (no Job Card attached).");
+        else if (allocs.length === 0 || same) setNotice(`Saved. Attached to Job Card ${saved.job_card_no}.`);
+        else setNotice(`Saved. ${saved.job_card_no} did not have room for all of it, so it was shared: ${allocs.map((a) => `${a.job_card_no} ${qn(a.qty)}`).join(" + ")}.`);
+        if (unalloc > 0) {
+          setWarn(`${qn(unalloc)} pieces fit on no open Job Card of this material, so they are not counted on any card. Check the cards in the Store.`);
+        }
       }
       setForm({ ...emptyForm, line: form.line, part_number: form.part_number, bom_item_name: form.bom_item_name, job_card_no: form.job_card_no });
       setSwitchNote("");
@@ -289,7 +308,7 @@ export default function ProductionEntry() {
                   {[
                     fmtD(c.issue_date),
                     c.material,
-                    `pending ${qn(c.pending_qty)} of ${qn(c.issued_qty)}`,
+                    `pending ${qn(c.op_pending_qty ?? c.pending_qty)} of ${qn(c.issued_qty)}`,
                     c.matches === false ? "other material" : null,
                   ]
                     .filter(Boolean)
@@ -298,16 +317,23 @@ export default function ProductionEntry() {
               ))}
             </datalist>
             {switchNote && <div className="text-[11px] text-orange-600 mt-1">{switchNote}</div>}
-            {cardInfo && cardInfo.found && (
-              <div className={`text-[11px] mt-1 ${Number(cardInfo.pending_qty) <= 0 ? "text-danger" : "text-ink-soft"}`}>
-                {fmtD(cardInfo.issue_date)} · issued {qn(cardInfo.issued_qty)} · used {qn(cardInfo.used_qty)} · pending {qn(cardInfo.pending_qty)}
-                {Number(cardInfo.pending_qty) <= 0 && storeCards[0] && storeCards[0].job_card_no.toLowerCase() !== cardInfo.job_card_no.toLowerCase()
-                  ? ` — fully used. Next card: ${storeCards[0].job_card_no} (pending ${qn(storeCards[0].pending_qty)})`
-                  : Number(cardInfo.pending_qty) <= 0
-                  ? " — fully used"
-                  : ""}
-              </div>
-            )}
+            {cardInfo && cardInfo.found && (() => {
+              const used = cardInfo.op_pending_qty != null ? cardInfo.op_used_qty : cardInfo.used_qty;
+              const pending = cardInfo.op_pending_qty ?? cardInfo.pending_qty;
+              const done = Number(pending) <= 0;
+              const next = storeCards.find((c) => c.job_card_no.toLowerCase() !== cardInfo.job_card_no.toLowerCase());
+              return (
+                <div className={`text-[11px] mt-1 ${done ? "text-danger" : "text-ink-soft"}`}>
+                  {fmtD(cardInfo.issue_date)} · issued {qn(cardInfo.issued_qty)} · used {qn(used)} · pending {qn(pending)}
+                  {cardInfo.op_pending_qty != null ? " (for this operation)" : ""}
+                  {done
+                    ? next
+                      ? ` — nothing left. A saved entry will go to the next card: ${next.job_card_no} (pending ${qn(next.op_pending_qty ?? next.pending_qty)})`
+                      : " — nothing left on this card"
+                    : ""}
+                </div>
+              );
+            })()}
             {cardInfo && !cardInfo.found && <div className="text-[11px] text-ink-soft mt-1">Not a Store Job Card (typed by hand).</div>}
           </div>
           <div>
@@ -412,6 +438,7 @@ export default function ProductionEntry() {
         {timeNote && <div className={`text-sm mt-3 ${timeNote.bad ? "text-danger" : "text-ink-soft"}`}>{timeNote.text}</div>}
         {error && <div className="text-sm text-danger mt-3">{error}</div>}
         {notice && !error && <div className="text-sm text-success mt-3">{notice}</div>}
+        {warn && <div className="text-sm text-orange-600 mt-1">{warn}</div>}
         <button type="submit" disabled={saving} className="btn-primary mt-4">
           {saving ? "Saving…" : "Save Entry"}
         </button>
