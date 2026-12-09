@@ -28,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from types import SimpleNamespace
 from datetime import date
 from decimal import Decimal
 from typing import Literal, Optional
@@ -95,6 +96,20 @@ def ensure_store_tables() -> None:
             conn.execute(text(
                 "CREATE INDEX IF NOT EXISTS idx_job_card_lines_jc ON job_card_lines (upper(trim(job_card_no)), section)"
             ))
+            # How one Production Log entry is shared between Job Cards when a card runs out (see
+            # plan_job_card_allocation). Entries without rows here simply belong to their own card.
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS job_card_allocations (
+                    id          SERIAL PRIMARY KEY,
+                    entry_id    INTEGER NOT NULL REFERENCES production_log_entries(id) ON DELETE CASCADE,
+                    job_card_no VARCHAR(50) NOT NULL,
+                    qty         NUMERIC(14,3) NOT NULL,
+                    ok_qty      NUMERIC(14,3),
+                    ng_qty      NUMERIC(14,3)
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jc_alloc_entry ON job_card_allocations (entry_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jc_alloc_jc ON job_card_allocations (upper(trim(job_card_no)))"))
             # The Job Card No typed/picked on a Production Log entry. Created here too so the Route Card
             # page works even if the column has not been added yet by another part of the app.
             conn.execute(text(
@@ -292,6 +307,104 @@ def _sync_if_stale(db: Session) -> Optional[str]:
     return _attempt_sync() or _last_error
 
 
+# Every (entry, card) pair with the quantity that belongs to that card. An entry that was split has rows in
+# job_card_allocations; every other entry belongs, in full, to the card typed on it.
+_ALLOC_CTE = """
+WITH alloc AS (
+    SELECT a.entry_id, upper(trim(a.job_card_no)) AS jc, coalesce(e.bom_item_name, '') AS item,
+           e.operation_name AS op, a.qty, a.ok_qty, a.ng_qty
+    FROM job_card_allocations a JOIN production_log_entries e ON e.id = a.entry_id
+    UNION ALL
+    SELECT e.id, upper(trim(e.job_card_no)), coalesce(e.bom_item_name, ''), e.operation_name,
+           e.produced_qty, e.ok_qty, e.ng_qty
+    FROM production_log_entries e
+    WHERE e.job_card_no IS NOT NULL AND trim(e.job_card_no) <> ''
+      AND NOT EXISTS (SELECT 1 FROM job_card_allocations a WHERE a.entry_id = e.id)
+)
+"""
+
+
+def _material_key(material: Optional[str]):
+    """Two cards are the same material when their size numbers match (22.2 x 2 x 841), else by name."""
+    nums = tuple(float(x) for x in re.findall(r"\d+(?:\.\d+)?", material or ""))
+    return nums if len(nums) >= 2 else (material or "").strip().lower()
+
+
+def plan_job_card_allocation(db: Session, job_card_no: str, item_name: Optional[str], operation_name: str,
+                             produced, ok, ng) -> dict:
+    """Decides which Job Card(s) an entry about to be saved belongs to, so that no card is ever used beyond
+    what the Store issued for it (no minus). Rule, per operation:
+        room on a card = issued qty - quantity already made by this operation on that card.
+    The entry goes to the chosen card up to its room; the rest goes to the next card of the same material,
+    oldest first (FIFO), and so on. Quantity that fits nowhere is reported as `unallocated`.
+    Call this BEFORE the entry is saved. A card that is not from the Store is left alone."""
+    qty = Decimal(str(produced or 0))
+    wanted = (job_card_no or "").strip()
+    plain = {"allocations": [{"job_card_no": wanted, "qty": qty}] if wanted else [], "unallocated": Decimal(0), "needs_rows": False}
+    if not wanted or qty <= 0:
+        return plain
+
+    cards = db.execute(text("""
+        SELECT max(job_card_no) AS label, upper(trim(job_card_no)) AS k, sum(issue_qty) AS issued,
+               min(issue_date) AS d, min(store_issue_id) AS fid, max(material_name) AS material
+        FROM store_issues
+        WHERE job_card_no IS NOT NULL AND trim(job_card_no) <> '' AND approval_status <> 'rejected'
+        GROUP BY upper(trim(job_card_no))
+    """)).mappings().all()
+    by_key = {c["k"]: c for c in cards}
+    chosen = by_key.get(wanted.upper())
+    if not chosen or chosen["issued"] is None:
+        return plain
+
+    made = {r[0]: Decimal(str(r[1] or 0)) for r in db.execute(text(
+        _ALLOC_CTE + " SELECT jc, sum(qty) FROM alloc WHERE item = :item AND op = :op GROUP BY jc"
+    ), {"item": item_name or "", "op": operation_name})}
+    room = lambda c: max(Decimal(str(c["issued"])) - made.get(c["k"], Decimal(0)), Decimal(0))
+
+    order = [chosen] + sorted(
+        (c for c in cards if c["k"] != chosen["k"] and c["issued"] is not None
+         and _material_key(c["material"]) == _material_key(chosen["material"])),
+        key=lambda c: (c["d"] is None, c["d"], c["fid"]),
+    )
+    parts, left = [], qty
+    for c in order:
+        take = min(left, room(c))
+        if take > 0:
+            parts.append([c["label"], take])
+            left -= take
+        if left <= 0:
+            break
+
+    # Share ok / ng in proportion to the quantity each card took (the last card takes the exact rest).
+    okd = None if ok is None else Decimal(str(ok))
+    ngd = None if ng is None else Decimal(str(ng))
+    q3 = Decimal("0.001")
+    done_ok = done_ng = Decimal(0)
+    allocations = []
+    for i, (label, take) in enumerate(parts):
+        last = i == len(parts) - 1 and left <= 0
+        o = None if okd is None else (okd - done_ok if last else (okd * take / qty).quantize(q3))
+        g = None if ngd is None else (ngd - done_ng if last else (ngd * take / qty).quantize(q3))
+        done_ok += o or 0
+        done_ng += g or 0
+        allocations.append({"job_card_no": label, "qty": take, "ok": o, "ng": g})
+
+    whole = len(parts) == 1 and parts[0][0] == chosen["label"] and parts[0][1] == qty
+    return {"allocations": allocations, "unallocated": left if left > 0 else Decimal(0), "needs_rows": not whole,
+            "chosen": chosen["label"]}
+
+
+def save_job_card_allocation(db: Session, entry_id: int, plan: dict) -> None:
+    """Stores the split worked out by plan_job_card_allocation for a saved entry."""
+    rows = plan["allocations"] or [{"job_card_no": plan.get("chosen"), "qty": Decimal(0), "ok": Decimal(0), "ng": Decimal(0)}]
+    for a in rows:
+        db.execute(text("""
+            INSERT INTO job_card_allocations (entry_id, job_card_no, qty, ok_qty, ng_qty)
+            VALUES (:e, :jc, :q, :o, :g)
+        """), {"e": entry_id, "jc": a["job_card_no"], "q": a["qty"], "o": a.get("ok"), "g": a.get("ng")})
+    db.commit()
+
+
 _token = {"value": None, "at": 0.0}
 
 
@@ -376,6 +489,7 @@ def list_job_cards(
     part_number: Optional[str] = None,
     item_name: Optional[str] = None,
     only_open: bool = False,
+    operation_name: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
@@ -385,10 +499,11 @@ def list_job_cards(
                   from the card); pending_qty = issued - used.
     matches     = True/False when part_number + item_name are given and the item's spec is known:
                   does the card's material appear in that item's spec (so it is the right material).
-    only_open   = leave out cards that are fully used (pending <= 0)."""
+    only_open   = leave out cards that are fully used. With operation_name (and item_name) this is judged for
+                  that one operation: op_pending_qty = issued - what this operation has already made."""
     sync_error = _sync_if_stale(db)
     last = db.execute(text("SELECT max(synced_at) FROM store_issues")).scalar()
-    rows = db.execute(text("""
+    rows = db.execute(text(_ALLOC_CTE + """
         SELECT max(s.job_card_no)                               AS job_card_no,
                sum(s.issue_qty)                                 AS issued_qty,
                max(s.uom)                                       AS uom,
@@ -398,12 +513,14 @@ def list_job_cards(
                max(s.department)                                AS department,
                min(s.issue_date)                                AS issue_date,
                min(s.store_issue_id)                            AS first_issue_id,
-               (SELECT count(*) FROM production_log_entries p
-                 WHERE upper(trim(p.job_card_no)) = upper(trim(max(s.job_card_no)))) AS entries,
+               (SELECT count(DISTINCT al.entry_id) FROM alloc al
+                 WHERE al.jc = upper(trim(max(s.job_card_no)))) AS entries,
                COALESCE((SELECT max(t.opsum) FROM (
-                            SELECT sum(p.produced_qty) AS opsum FROM production_log_entries p
-                            WHERE upper(trim(p.job_card_no)) = upper(trim(max(s.job_card_no)))
-                            GROUP BY coalesce(p.bom_item_name, ''), p.operation_name) t), 0) AS used_qty
+                            SELECT sum(al.qty) AS opsum FROM alloc al
+                            WHERE al.jc = upper(trim(max(s.job_card_no))) GROUP BY al.item, al.op) t), 0) AS used_qty,
+               COALESCE((SELECT sum(al.qty) FROM alloc al
+                         WHERE al.jc = upper(trim(max(s.job_card_no))) AND CAST(:op AS TEXT) IS NOT NULL
+                           AND al.op = CAST(:op AS TEXT) AND al.item = coalesce(CAST(:item AS TEXT), '')), 0) AS op_used_qty
         FROM store_issues s
         WHERE s.job_card_no IS NOT NULL AND trim(s.job_card_no) <> '' AND s.approval_status <> 'rejected'
           AND (CAST(:q AS TEXT) IS NULL OR s.job_card_no ILIKE '%' || CAST(:q AS TEXT) || '%'
@@ -411,7 +528,8 @@ def list_job_cards(
         GROUP BY upper(trim(s.job_card_no))
         ORDER BY max(s.issue_date) DESC NULLS LAST, max(s.store_issue_id) DESC
         LIMIT :limit
-    """), {"q": (q or "").strip() or None, "limit": limit}).mappings().all()
+    """), {"q": (q or "").strip() or None, "limit": limit,
+           "op": (operation_name or "").strip() or None, "item": (item_name or "").strip() or None}).mappings().all()
     cards = [dict(r) for r in rows]
 
     spec = None
@@ -425,12 +543,16 @@ def list_job_cards(
     spec_nums = nums(spec)
 
     for c in cards:
-        issued, used = c["issued_qty"], c["used_qty"]
-        c["pending_qty"] = (issued - used) if issued is not None and used is not None else None
+        issued, used, op_used = c["issued_qty"], c["used_qty"], c["op_used_qty"]
+        # Never shown below 0: a card that is used up says 0, not a minus.
+        c["pending_qty"] = max(issued - used, 0) if issued is not None and used is not None else None
+        c["op_pending_qty"] = max(issued - op_used, 0) if (operation_name and issued is not None) else None
+        c["over_used"] = bool(issued is not None and used is not None and used > issued)
         mat_nums = nums(c["material"])
         c["matches"] = has_seq(spec_nums, mat_nums) if (spec_nums and len(mat_nums) >= 2) else None
     if only_open:
-        cards = [c for c in cards if c["pending_qty"] is None or c["pending_qty"] > 0]
+        key = "op_pending_qty" if operation_name else "pending_qty"
+        cards = [c for c in cards if c[key] is None or c[key] > 0]
     return {
         "configured": is_configured(),
         "last_synced": last,
@@ -468,12 +590,24 @@ def get_job_card(job_card_no: str, db: Session = Depends(get_db), current_user=D
         WHERE upper(trim(job_card_no)) = upper(trim(:jc))
     """), {"jc": jc}).mappings().one()
 
-    entries = (
-        db.query(models.ProductionLogEntry)
-        .filter(text("upper(trim(production_log_entries.job_card_no)) = :jc").bindparams(jc=jc.upper()))
-        .order_by(models.ProductionLogEntry.entry_date, models.ProductionLogEntry.id)
-        .all()
-    )
+    alloc_rows = db.execute(text(_ALLOC_CTE + """
+        SELECT e.id, e.entry_date, e.shift, e.machine_no, e.operator_name, e.part_number, e.bom_item_name,
+               e.operation_name, e.planned_qty, e.produced_qty AS entry_produced, e.rejection_reason,
+               al.qty, al.ok_qty, al.ng_qty
+        FROM alloc al JOIN production_log_entries e ON e.id = al.entry_id
+        WHERE al.jc = upper(trim(:jc))
+        ORDER BY e.entry_date, e.id
+    """), {"jc": jc}).mappings().all()
+    entries = []
+    for r in alloc_rows:
+        share = (r["qty"] / r["entry_produced"]) if r["entry_produced"] and r["qty"] < r["entry_produced"] else 1
+        entries.append(SimpleNamespace(
+            id=r["id"], entry_date=r["entry_date"], shift=r["shift"], machine_no=r["machine_no"],
+            operator_name=r["operator_name"], part_number=r["part_number"], bom_item_name=r["bom_item_name"],
+            operation_name=r["operation_name"], rejection_reason=r["rejection_reason"],
+            planned_qty=(r["planned_qty"] * share) if r["planned_qty"] is not None else None,
+            produced_qty=r["qty"], ok_qty=r["ok_qty"], ng_qty=r["ng_qty"],
+        ))
     if head["n"] == 0 and not entries:
         raise HTTPException(status_code=404, detail="Job Card not found in the Store or in Production Logs")
 
@@ -550,7 +684,8 @@ def get_job_card(job_card_no: str, db: Session = Depends(get_db), current_user=D
         "last_step_name": steps[-1]["operation_name"] if steps else None,
         "last_step_ok": steps[-1]["ok"] if steps else 0,
         "used_qty": max((s["produced"] for s in steps), default=0),
-        "pending_qty": (float(head["issued_qty"]) - max((s["produced"] for s in steps), default=0)) if head["issued_qty"] is not None else None,
+        "pending_qty": max(float(head["issued_qty"]) - max((s["produced"] for s in steps), default=0), 0) if head["issued_qty"] is not None else None,
+        "over_used": bool(head["issued_qty"] is not None and max((s["produced"] for s in steps), default=0) > float(head["issued_qty"])),
         "lines": _load_lines(db, jc),
         "can_delete_lines": _role_name(current_user) in LINE_DELETE_ROLES,
     }
