@@ -234,7 +234,7 @@ function CardView({ jobCardNo, onClose }) {
     ["Requisition Qty", card.required_qty != null ? `${num(card.required_qty)} ${card.uom || ""}`.trim() : "\u2014"],
     ["Qty Issued", qty],
     ["Used (production)", num(card.used_qty)],
-    ["Pending", card.pending_qty != null ? `${num(card.pending_qty)}${Number(card.pending_qty) <= 0 ? "  (fully used)" : ""}` : "\u2014"],
+    ["Pending", card.pending_qty != null ? `${num(card.pending_qty)}${Number(card.pending_qty) <= 0 ? "  (fully used)" : ""}${card.over_used ? ` - used ${num(card.used_qty)}, more than issued` : ""}` : "\u2014"],
     ["Issued By", dash(card.issued_by)],
     ["MTC No / Heat No.", dash(card.lots)],
     ["Supplier Name", dash(card.supplier)],
@@ -538,7 +538,9 @@ export default function RouteCard() {
                   <td>{num(c.used_qty)}</td>
                   <td className={Number(c.pending_qty) <= 0 ? "text-danger font-medium" : "font-medium"}>
                     {num(c.pending_qty)}
-                    {c.pending_qty != null && Number(c.pending_qty) <= 0 && <span className="block text-[10px]">fully used</span>}
+                    {c.pending_qty != null && Number(c.pending_qty) <= 0 && (
+                      <span className="block text-[10px]">fully used{c.over_used ? ` (over by ${num(Number(c.used_qty) - Number(c.issued_qty))})` : ""}</span>
+                    )}
                   </td>
                   <td>{dash(c.lots)}</td>
                   <td>{dash(c.department)}</td>
