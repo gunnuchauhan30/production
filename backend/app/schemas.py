@@ -1,7 +1,7 @@
 """Pydantic schemas — request/response shapes for the API."""
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Optional
+from typing import List, Optional
 from pydantic import BaseModel, ConfigDict
 from .models import PpeRole, ScheduleStatus, PdiStage, PdiResult, DispatchStatus
 
@@ -410,3 +410,6 @@ class ProductionLogEntryOut(ProductionLogEntryCreate):
     performance: Optional[Decimal] = None
     quality: Optional[Decimal] = None
     oee: Optional[Decimal] = None
+    # Only filled when an entry is saved with a Job Card: how its quantity was shared between cards.
+    job_card_allocations: Optional[List[dict]] = None
+    job_card_unallocated: Optional[Decimal] = None
