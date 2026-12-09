@@ -215,6 +215,16 @@ def add_entry(
                 status_code=400,
                 detail=f"Job Card {rc.job_card_no} is for part '{rc.part_number}', not '{payload.part_number}'",
             )
+    # A Job Card must never go above what the Store issued: work out how this entry is shared between cards.
+    plan = None
+    if payload.job_card_no:
+        try:
+            from .store_sync import plan_job_card_allocation
+            plan = plan_job_card_allocation(db, payload.job_card_no, payload.bom_item_name, payload.operation_name,
+                                            payload.produced_qty, payload.ok_qty, payload.ng_qty)
+        except Exception:
+            db.rollback()   # Store tables not there yet or Store data unreadable: save the entry as typed
+            plan = None
     data = payload.model_dump(exclude={"unplanned_down_time_min"})
     computed = _compute_oee_fields(payload, db)
     row = models.ProductionLogEntry(
@@ -226,6 +236,17 @@ def add_entry(
     db.add(row)
     db.commit()
     db.refresh(row)
+    if plan:
+        if plan["needs_rows"]:
+            try:
+                from .store_sync import save_job_card_allocation
+                save_job_card_allocation(db, row.id, plan)
+            except Exception:
+                db.rollback()
+                plan["needs_rows"] = False
+        # told to the screen, not stored on the entry itself
+        row.job_card_allocations = [{"job_card_no": a["job_card_no"], "qty": float(a["qty"])} for a in plan["allocations"]]
+        row.job_card_unallocated = float(plan["unallocated"])
     return row
 
 
@@ -364,4 +385,3 @@ def bulk_delete_entries(
     db.commit()
     return {"deleted": len(found)}
 
- 
