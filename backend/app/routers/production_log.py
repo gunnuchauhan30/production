@@ -206,6 +206,13 @@ def add_entry(
 ):
     if payload.job_card_no is not None:
         payload.job_card_no = payload.job_card_no.strip()[:50] or None
+    # An optional Tool (from Tool Monitoring): must exist and not be retired.
+    tool_code = None
+    if payload.tool_code is not None:
+        payload.tool_code = payload.tool_code.strip()[:50] or None
+    if payload.tool_code:
+        from .tools import check_tool_for_entry
+        tool_code = check_tool_for_entry(db, payload.tool_code)
     if payload.route_card_id is not None:
         rc = db.query(models.RouteCard).get(payload.route_card_id)
         if not rc:
@@ -225,7 +232,7 @@ def add_entry(
         except Exception:
             db.rollback()   # Store tables not there yet or Store data unreadable: save the entry as typed
             plan = None
-    data = payload.model_dump(exclude={"unplanned_down_time_min"})
+    data = payload.model_dump(exclude={"unplanned_down_time_min", "tool_code"})
     computed = _compute_oee_fields(payload, db)
     row = models.ProductionLogEntry(
         **data,
@@ -236,6 +243,17 @@ def add_entry(
     db.add(row)
     db.commit()
     db.refresh(row)
+    # Tool Monitoring: a tool named on the entry is stored with a plain update (it is not a model column), and
+    # every tool whose rule this entry counted for is checked: close to or past the end of its life -> alert.
+    try:
+        from .tools import alerts_for_entry
+        if tool_code:
+            db.execute(text("UPDATE production_log_entries SET tool_code = :c WHERE id = :id"), {"c": tool_code, "id": row.id})
+            db.commit()
+            row.tool_code = tool_code
+        row.tool_alerts = alerts_for_entry(db, payload.part_number, payload.operation_name, payload.machine_no, tool_code)
+    except Exception:
+        db.rollback()
     if plan:
         if plan["needs_rows"]:
             try:
