@@ -381,6 +381,7 @@ class ProductionLogEntryCreate(BaseModel):
     bom_item_name: Optional[str] = None   # which BOM item (Tube, Housing Pipe, etc.)
     route_card_id: Optional[int] = None   # (not used by the form any more)
     job_card_no: Optional[str] = None     # optional: Job Card No typed by the operator
+    tool_code: Optional[str] = None       # optional: the tool used (Tool Monitoring)
     entry_date: date
     shift: Optional[str] = None
     machine_no: Optional[str] = None
@@ -413,3 +414,4 @@ class ProductionLogEntryOut(ProductionLogEntryCreate):
     # Only filled when an entry is saved with a Job Card: how its quantity was shared between cards.
     job_card_allocations: Optional[List[dict]] = None
     job_card_unallocated: Optional[Decimal] = None
+    tool_alerts: Optional[List[dict]] = None   # tools this entry counted for that are near / past the end of their life
